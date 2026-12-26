@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Sourced by /sbin/hotplug-call button (/etc/hotplug.d/button/10-zte-mesh-wps)
 # Physical WPS button handler for ZWRT Mesh pairing & long-press Agent unbind:
+# - Release < 2s: toggles the router's LEDs on/off (saved across reboots)
 # - Hold >= 2s (while pressed): opens 120s WPS pairing window + fast-blinks WPS LED
 # - Hold >= 8s (on release, bound Agent only): unbinds Agent back to standalone 192.168.1.1
 
@@ -16,6 +17,19 @@ if [ "$BUTTON" = "wps" ]; then
 			rm -f "$ZMESH_WPS_PIDFILE"
 			[ -n "$pid" ] && kill "$pid" >/dev/null 2>&1 || true
 		fi
+	}
+
+	zmesh_toggle_leds() {
+		local st id cmd
+		st="$(ubus call zte.mesh status 2>/dev/null)" || return 0
+		id="$(echo "$st" | jsonfilter -e '@.local_node_id')"
+		[ -n "$id" ] || return 0
+		if [ "$(echo "$st" | jsonfilter -e '@.led_enabled')" = "true" ]; then
+			cmd="led_off"
+		else
+			cmd="led_on"
+		fi
+		ubus call zte.mesh node_action "{\"target\":\"$id\",\"cmd\":\"$cmd\"}" >/dev/null 2>&1 || true
 	}
 
 	case "$ACTION" in
@@ -34,8 +48,13 @@ if [ "$BUTTON" = "wps" ]; then
 			fi
 			;;
 		released)
+			# Token still present = the 2s timer has not fired yet
+			ZMESH_SHORT=0
+			[ -f "$ZMESH_WPS_TOKFILE" ] && ZMESH_SHORT=1
 			zmesh_cancel_hold_timer
-			if [ -n "$SEEN" ] && [ "$SEEN" -ge 8 ] 2>/dev/null; then
+			if [ "$ZMESH_SHORT" = "1" ] && [ "${SEEN:-0}" -lt 2 ] 2>/dev/null; then
+				zmesh_toggle_leds
+			elif [ -n "$SEEN" ] && [ "$SEEN" -ge 8 ] 2>/dev/null; then
 				if ubus -S list zte.mesh >/dev/null 2>&1; then
 					ubus call zte.mesh wps_long_press '{"source":"button"}' >/dev/null 2>&1 || true
 				fi
