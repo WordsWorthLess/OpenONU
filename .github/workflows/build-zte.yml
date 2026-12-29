@@ -202,9 +202,9 @@ jobs:
           ls -lh release_out/
           SYS_COUNT=$(ls -1 release_out/*-squashfs-sysupgrade.bin 2>/dev/null | wc -l)
           INIT_COUNT=$(ls -1 release_out/*-initramfs.itb 2>/dev/null | wc -l)
-          echo "Built sysupgrade .bin count: $SYS_COUNT (expected 16; zte_f7615mv3 is Stage-1 initramfs-only)"
+          echo "Built sysupgrade .bin count: $SYS_COUNT (expected 17; F7615MV3 promoted to formal nand-ubi)"
           echo "Built initramfs .itb count: $INIT_COUNT (expected 17)"
-          test "$SYS_COUNT" -eq 16
+          test "$SYS_COUNT" -eq 17
           test "$INIT_COUNT" -eq 17
 
       - name: Upload ZTE ZX279133 firmware artifacts
@@ -254,11 +254,22 @@ jobs:
           TITLE="OpenONU ZTE ZX279133/ZX279132 Fleet (17 Profiles, Linux 7.4 Final) - $(date -u +%Y-%m-%d)"
           cat << 'NOTES' > release_notes.md
           ### OpenONU ZTE ZX279133 / ZX279132 Firmware Build Summary
-          - **Kernel**: **Linux 7.4 Final** (`linux-7.4.tar.xz`, upgraded from 7.4-rc6; ported from `fxfall/ZWRT`)
-          - **NEW ZX279133 Boards (+2 -> 17 Profiles)**: Added **Skyworth SK-D847N** (`skyworth_sk-d847n`, MT7916 Wi-Fi 6 + WOE) and **ZTE ZXHN F7615TV3** (`zte_f7615tv3`, MT7916 Wi-Fi 6 + WOE).
+          - **Kernel**: **Linux 7.4 Final (`uname -r = 7.4.0`)** (`linux-7.4.tar.xz`, ported from `fxfall/ZWRT`; 3-segment `KERNELRELEASE=7.4.0` fixes `honk-core` / Aya eBPF `netkit` TCX & cgroup BPF link attachment on Linux 7.4 — resolves #22!)
+          - **ZX279133 Dual-HIF MT7916 PCIe Regression Fix (Resolves #31)**:
+            - Fixed `242-pci-zx279133-pcie.patch` where ZX279132-oriented changes (`stuck_poll` 3x `stop_link()`/`start_link()` retries, `SYSCTRL+0x48` clear in `stop_link()`, and unconditional `LNKCAP2` Gen2 override) ran on ZX279133, resetting both root ports' DBI to `[bus 00-00]` and knocking out `pcie0` (`14c3:7906`, `of_irq_parse_pci rc=134` / `D3cold->D0`) on F7615TV3 while keeping ZX279132 G7615 Gen2/POLL recovery intact.
+          - **MT7916 Wi-Fi WOE 0-CPU Offload, Client Association & Packet Loss Fix (Resolves #28)**:
+            - Synced all **89/89 ZWRT (`3d9c45e2`) kernel patches** onto Linux 7.4 Final (including `nf_flow_table_mac_moved()` + `flow_offload_switchdev_notifier` in `319`, SQM v5 HW demote & QUIC SNI extraction in `736`, `tun_fastpath`/`ovpn`, and `CONFIG_NF_CONNTRACK_CLIENT_QUOTA`).
+            - Rebased **`mt76` r2** (`200-zte-mt7915-woe-0cpu-offload.patch` + `223`/`230`/`235`/`236`/`238`) onto latest `e64dbfa6`, removed stale `hostapd` `050-Fix-OpenWrt-13156.patch` (**`hostapd` r2**), and synced `wifi-affinity.sh` + `packet-steering.sh` (eliminating dual-core `zx-woe-tx*` CPU0 collision and fixing `mt76-tx` thread affinity, Wi-Fi→gateway packet loss/stalls, and WPA2/WPA3 association failures).
+            - Added **`firewall4` r3 (`124`)** per-device bridge HW offload probe so non-offloadable Wi-Fi bridge ports never fail atomic `table bridge fw4` reload.
+          - **Huawei OLT O5→Deactivate Fix (`zte-pon-tools` `r35`) & Boot `sysfs_warn_dup` Fix**:
+            - Defaulted **`huawei_ont_image_mode` (ME 350 Attr 7)** to `0x01` alongside stock Huawei ME 350 Attr 1..16 defaults (`0x0000012c` etc.), fixing Huawei OLTs that deactivated the ONU right after `OMCI-MIC verified OK` (`omci_rx=20, loid_auth=0xff`), while keeping full `huawei_me350_attr7` / `huawei_me373_attr14` / `hex:<bytes>` UCI override support and syncing `epon_oam.c` + `pon_calibrate.c`.
+            - Gated `libopenssl-devcrypto`'s `kmod-cryptodev` dependency with `&& !TARGET_zte_zx279133` so OpenSSL uses `zx279133-ipsec`'s native `/dev/crypto` without triggering a boot `sysfs_warn_dup` call trace.
+          - **Full ZWRT Userspace & DTS Sync**: Synced `zte-core`, `zte-iptv-msd`, `luci-app-zte-iptv`, `sqm-npu-policy`, `luci-app-zte-sqm`, `zte-audit`, `luci-app-zte-audit`, `zte-fwslot`, `luci-app-zte-fwslot`, `platform.sh`, `99-zte-wifi-fw4`, `12-sr1010-conntrack.conf`, and board DTS/DTSI updates while preserving OpenONU's `zte-meshd`/`luci-app-zte-mesh`, `honk` r2, and `zte-wlan-caldata` r6.
+          - **Retained 7615 TX Laser & Optical Fixes + `ZXHN G7615V2` Full FTTR Mini-OLT + `F7615MV3` Formal `nand-ubi`**:
+            - `pon.main.enabled='1'`, `disable_tx=0`, ZX279132 `pinctrl+0x08` mux + `gpiod_direction_output`, `opsd-gpios` polarity fix, `zte_g7615v2` full ZX279201 1.244G FTTR OLT + `zte-fttrd` `r35` + `luci-app-zte-fttr` `r13` + Mesh, `zte_f7615mv3` formal `squashfs-sysupgrade.bin`.
           - **DAE v2.1.3 + Honk v0.1.0-beta.8 (embedded doona UI + Clash/Native API)**: Pre-installed `dae` + `honk` + `luci-app-dae` + `luci-app-honk` + `luci-lib-daeuniverse` on all 17 ZX279133/ZX279132 boards, while preserving all native nftables TPROXY / Socket / NFQUEUE / `kmod-npu-tun` kernel modules.
           - **FullCone NAT & Auto-Mount**: Enabled `CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y` in ZX279133 kernel for `kmod-nft-fullcone`, and enabled universal USB storage auto-mount (`anon_mount=1` / `auto_mount=1` / `auto_swap=1`).
-          - **Formats**: `*-squashfs-sysupgrade.bin` (16 flashable profiles) + `*-initramfs.itb` (all 17 RAM-boot recovery profiles; `zte_f7615mv3` is Stage-1 initramfs-only).
+          - **Formats**: `*-squashfs-sysupgrade.bin` (all 17 flashable profiles) + `*-initramfs.itb` (all 17 RAM-boot recovery profiles).
 
           ### Supported ZTE ZX279133 / ZX279132 Devices (17 Profiles)
           | Profile | Board | SoC / Flash Layout | Interfaces | Wireless / Extra |
@@ -273,12 +284,12 @@ jobs:
           | `zte_f7015tv3` | ZTE ZXHN F7015TV3 | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, XG-PON, 2× USB | Wired-only |
           | `zte_f7015uv3b` | ZTE ZXHN F7015UV3b | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | Wired-only |
           | `zte_g7615` | ZTE ZXHN G7615 | ZX279132, Syzygy dual-UBI | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) + ZTE Mesh |
-          | `zte_f7615mv3` | ZTE ZXHN F7615MV3 | ZX279133, Stage-1 initramfs-only | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE), RAM-boot `.itb` only |
+          | `zte_f7615mv3` | ZTE ZXHN F7615MV3 | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) |
           | `zte_f7615mv30` | ZTE ZXHN F7615MV30 | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) |
           | `zte_f7615tv3` | ZTE ZXHN F7615TV3 | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) |
           | `zte_f7615uv3b` | ZTE ZXHN F7615UV3b | ZX279133, `nand-ubi` | 1× 2.5G + 3× GE, 10G PON, 2× USB | MT7916 Wi-Fi 6 (WOE) |
           | `zte_g7615av5` | ZTE ZXHN G7615AV5 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, Combo PON | MT7916 Wi-Fi 6 (WOE) + FTTR OLT + Mesh + SR LEDs |
-          | `zte_g7615v2` | ZTE ZXHN G7615V2 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | MT7916 Wi-Fi 6 (WOE) |
+          | `zte_g7615v2` | ZTE ZXHN G7615V2 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | MT7916 Wi-Fi 6 (WOE) + **FTTR OLT** + Mesh |
           | `zte_g7715v5` | ZTE ZXHN G7715V5 | ZX279133, `nand-ubi` | 1× 2.5G (ZX279201) + 3× GE, 10G PON | QCN9224 Wi-Fi 7 (`ath12k` dual-MAC) |
 
           > **Note**: Always back up vendor calibration partitions (`parameter tags`, `wlan`, `usercfg`) and verify `cat /tmp/sysinfo/board_name` + `SHA256SUMS.txt` before flashing (`sysupgrade -T <image>`). For `zte_g7615` (ZX279132), Syzygy dual-UBI U-Boot is required before flashing `sysupgrade.bin`. Built from commit `${{ github.sha }}`.

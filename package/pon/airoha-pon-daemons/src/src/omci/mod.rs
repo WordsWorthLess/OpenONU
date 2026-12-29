@@ -19,15 +19,79 @@ mod security;
 use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use self::backend::DataPathBackend;
+use self::config::OmciHexLogMode;
 use self::control::{start_server, StatusHub};
 use self::mib::{Mib, CLASS_CTC_LOID_AUTH};
-use self::protocol::{Request, Response, ACTION_SET};
+use self::protocol::{
+    Request, Response, ACTION_REBOOT, ACTION_SET, ACTION_SYNCHRONIZE_TIME, ACTION_TEST,
+};
+use crate::runtime::{interface_carrier_up, parent_interface_name, reregister_pon_interface};
 use crate::transport::{line_is_down, PacketSocket, PACKET_OUTGOING};
 
 const RECEIVE_BUFFER_LEN: usize = 2048;
 const RESPONSE_CACHE_SIZE: usize = 32;
+/* Wait for the OMCI Reboot response to leave the TX queue before bouncing the PON link. */
+const OLT_REBOOT_DELAY: Duration = Duration::from_millis(500);
+/* Rate-limit OLT-initiated reboots so a misbehaving OLT cannot keep the line down. */
+const OLT_REBOOT_MAX: u32 = 3;
+const OLT_REBOOT_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Default)]
+struct OltRebootGuard {
+    window_start: Option<Instant>,
+    count: u32,
+}
+
+impl OltRebootGuard {
+    fn allow(&mut self, now: Instant) -> bool {
+        let expired = self
+            .window_start
+            .is_none_or(|start| now.saturating_duration_since(start) >= OLT_REBOOT_WINDOW);
+        if self.count == 0 || expired {
+            self.window_start = Some(now);
+            self.count = 0;
+        }
+        if self.count >= OLT_REBOOT_MAX {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
+fn execute_olt_reboot(
+    omci_interface: &str,
+    parent_pon: Option<&str>,
+    guard: &mut OltRebootGuard,
+    cache: &mut VecDeque<CachedResponse>,
+) {
+    let Some(pon_iface) = parent_pon else {
+        println!("OMCI Reboot from OLT: skipped because parent PON interface is unknown");
+        return;
+    };
+    /* Fail-closed: if carrier already dropped (e.g. OLT deactivated laser), do not touch ponX. */
+    if !interface_carrier_up(omci_interface) {
+        println!("OMCI Reboot from OLT: skipped because {omci_interface} carrier is already down");
+        return;
+    }
+    if !guard.allow(Instant::now()) {
+        println!(
+            "OMCI Reboot from OLT not carried out: {} already within {} min",
+            OLT_REBOOT_MAX,
+            OLT_REBOOT_WINDOW.as_secs() / 60
+        );
+        return;
+    }
+    cache.clear();
+    match reregister_pon_interface(pon_iface) {
+        Ok(true) => println!("OMCI Reboot from OLT: re-registered PON link on {pon_iface}"),
+        Ok(false) => println!("OMCI Reboot from OLT: skipped because {pon_iface} is already down"),
+        Err(error) => println!("OMCI Reboot from OLT: re-registration failed on {pon_iface}: {error}"),
+    }
+}
 
 pub use self::config::IdentityConfig;
 
@@ -67,6 +131,36 @@ fn cache_insert(cache: &mut VecDeque<CachedResponse>, frame: &[u8], response: &R
     });
 }
 
+fn format_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn should_log_omci_hex(
+    mode: OmciHexLogMode,
+    class_id: u16,
+    action: u8,
+    result: Option<u8>,
+) -> bool {
+    match mode {
+        OmciHexLogMode::Off => false,
+        OmciHexLogMode::All => true,
+        OmciHexLogMode::Focused => {
+            matches!(
+                class_id,
+                247 | 332 | 350 | 351 | 373 | 0xffb1 | 0xfff9 | 0xfffa
+            ) || action == ACTION_TEST
+                || action == ACTION_REBOOT
+                || action == ACTION_SYNCHRONIZE_TIME
+                || matches!(result, Some(code) if code != 0)
+        }
+    }
+}
+
 pub fn run_agent(
     interface: &str,
     mut identity: IdentityConfig,
@@ -75,11 +169,19 @@ pub fn run_agent(
     let loid_configured = !identity.loid.is_empty();
     let omcc_version = identity.omcc_version;
     let disable_enhanced_security = identity.disable_enhanced_security;
+    let omci_psk_label = identity.omci_psk.label();
+    let esc_crypto_label = identity.enhanced_security_crypto.label();
+    let log_omci_hex = identity.log_omci_hex;
     let mut backend = DataPathBackend::for_omci_interface(interface, identity.alloc_id_timeout)?;
     if let Some(serial) = backend.active_serial_number()? {
         identity.serial_number = serial.to_vec();
     }
+    let parent_pon = parent_interface_name(interface).ok();
     let mut mib = Mib::from_identity(&identity);
+    let pon_name = parent_pon.as_deref().unwrap_or("pon0");
+    mib.set_frontend_debugfs_path(std::path::PathBuf::from(format!(
+        "/sys/kernel/debug/airoha-xpon-{pon_name}/frontend"
+    )));
     let socket = PacketSocket::open(interface)?;
     let status = StatusHub::new(interface, loid_configured);
     let initial_provisioning = mib.provisioning_snapshot();
@@ -92,29 +194,67 @@ pub fn run_agent(
     let _control_server = start_server(control_socket, status.clone())?;
     let mut receive_buffer = [0u8; RECEIVE_BUFFER_LEN];
     let mut cache = VecDeque::<CachedResponse>::with_capacity(RESPONSE_CACHE_SIZE);
+    let mut olt_reboot_due: Option<Instant> = None;
+    let mut olt_reboot_guard = OltRebootGuard::default();
 
     println!(
-        "OMCI agent started: interface={} control_socket={} loid_configured={} omcc_version=0x{:02x} disable_enhanced_security={}",
+        "OMCI agent started: interface={} control_socket={} loid_configured={} omcc_version=0x{:02x} disable_enhanced_security={} omci_psk={} enhanced_security_crypto={} log_omci_hex={}",
         interface,
         control_socket.display(),
         loid_configured,
         omcc_version,
-        disable_enhanced_security
+        disable_enhanced_security,
+        omci_psk_label,
+        esc_crypto_label,
+        log_omci_hex.label()
     );
 
     loop {
-        if let Some(interval) = backend.recheck_interval() {
+        if let Some(due) = olt_reboot_due {
+            if Instant::now() >= due {
+                olt_reboot_due = None;
+                execute_olt_reboot(
+                    interface,
+                    parent_pon.as_deref(),
+                    &mut olt_reboot_guard,
+                    &mut cache,
+                );
+                continue;
+            }
+        }
+        let reboot_remaining =
+            olt_reboot_due.map(|due| due.saturating_duration_since(Instant::now()));
+        let wait_timeout = match (backend.recheck_interval(), reboot_remaining) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(interval) = wait_timeout {
             match socket.wait_readable(interval) {
                 Ok(true) => {}
                 Ok(false) => {
-                    // The kernel may have applied deferred paths since the last OMCI request.
-                    let provisioning = mib.provisioning_snapshot();
-                    backend.reconcile(&provisioning);
-                    status.record_provisioning(
-                        provisioning,
-                        mib.data_path_graph(),
-                        backend.status(),
-                    );
+                    if let Some(due) = olt_reboot_due {
+                        if Instant::now() >= due {
+                            olt_reboot_due = None;
+                            execute_olt_reboot(
+                                interface,
+                                parent_pon.as_deref(),
+                                &mut olt_reboot_guard,
+                                &mut cache,
+                            );
+                        }
+                    }
+                    if backend.recheck_interval().is_some() {
+                        // The kernel may have applied deferred paths since the last OMCI request.
+                        let provisioning = mib.provisioning_snapshot();
+                        backend.reconcile(&provisioning);
+                        status.record_provisioning(
+                            provisioning,
+                            mib.data_path_graph(),
+                            backend.status(),
+                        );
+                    }
                     continue;
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -129,6 +269,7 @@ pub fn run_agent(
                 if line_is_down(&error) && socket.interface_present() {
                     // Retransmissions never span a line down; the MIB itself is retained.
                     cache.clear();
+                    olt_reboot_due = None;
                     continue;
                 }
                 return Err(error);
@@ -162,56 +303,95 @@ pub fn run_agent(
             );
         }
 
-        let (response, retransmission, attribute_value_changes) = match cache_lookup(
-            &cache,
-            received.bytes,
-        ) {
-            Some(response) => (response, true, Vec::new()),
-            None => {
-                if let Some(serial) = backend.active_serial_number()? {
-                    mib.set_onu_serial(serial);
-                }
-                let response = mib.dispatch(&request);
-                if let Some(msk) = mib.take_pending_master_session_key() {
-                    let install_result = backend.install_master_session_key(&msk);
-                    let installed = install_result.is_ok();
-                    mib.complete_master_session_key_install(installed);
-                    match install_result {
-                        Ok(()) => println!("OMCI enhanced security authentication: accepted"),
-                        Err(error) => println!(
-                            "OMCI enhanced security authentication: kernel key install failed: {error}"
-                        ),
-                    }
-                }
-                let attribute_value_changes = mib.take_attribute_value_changes();
-                let provisioning = mib.provisioning_snapshot();
-                backend.reconcile(&provisioning);
-                status.record_provisioning(provisioning, mib.data_path_graph(), backend.status());
-                cache_insert(&mut cache, received.bytes, &response);
-                (response, false, attribute_value_changes)
-            }
+        let cached = if request.action == ACTION_TEST || request.action == ACTION_REBOOT {
+            None
+        } else {
+            cache_lookup(&cache, received.bytes)
         };
+        let (response, retransmission, test_results, attribute_value_changes, requested_reboot) =
+            match cached {
+                Some(response) => (response, true, Vec::new(), Vec::new(), false),
+                None => {
+                    if let Some(serial) = backend.active_serial_number()? {
+                        mib.set_onu_serial(serial);
+                    }
+                    let response = mib.dispatch(&request);
+                    if let Some(msk) = mib.take_pending_master_session_key() {
+                        let install_result = backend.install_master_session_key(&msk);
+                        let installed = install_result.is_ok();
+                        mib.complete_master_session_key_install(installed);
+                        match install_result {
+                            Ok(()) => println!("OMCI enhanced security authentication: accepted"),
+                            Err(error) => println!(
+                                "OMCI enhanced security authentication: kernel key install failed: {error}"
+                            ),
+                        }
+                    }
+                    let test_results = mib.take_test_results();
+                    let attribute_value_changes = mib.take_attribute_value_changes();
+                    let requested_reboot = mib.take_pending_olt_reboot();
+                    let provisioning = mib.provisioning_snapshot();
+                    backend.reconcile(&provisioning);
+                    status.record_provisioning(
+                        provisioning,
+                        mib.data_path_graph(),
+                        backend.status(),
+                    );
+                    if request.action != ACTION_TEST && request.action != ACTION_REBOOT {
+                        cache_insert(&mut cache, received.bytes, &response);
+                    }
+                    (
+                        response,
+                        false,
+                        test_results,
+                        attribute_value_changes,
+                        requested_reboot,
+                    )
+                }
+            };
 
         if let Err(error) = socket.send(response.as_bytes()) {
             status.record_transport_error(&error.to_string());
             if line_is_down(&error) {
                 cache.clear();
+                olt_reboot_due = None;
                 continue;
             }
             return Err(error);
         }
         let result = response.result();
         status.record_tx(&request, result, retransmission);
+        if should_log_omci_hex(log_omci_hex, request.class_id, request.action, result) {
+            println!(
+                "OMCI HEX RX class={} entity=0x{:04x} act=0x{:02x} mask=0x{:04x} raw={}",
+                request.class_id,
+                request.entity_id,
+                request.action,
+                request.attribute_mask,
+                format_hex(received.bytes)
+            );
+            println!(
+                "OMCI HEX TX class={} entity=0x{:04x} act=0x{:02x} res={:?} raw={}",
+                request.class_id,
+                request.entity_id,
+                request.action,
+                result,
+                format_hex(response.as_bytes())
+            );
+        }
+        if requested_reboot && olt_reboot_due.is_none() {
+            olt_reboot_due = Some(Instant::now() + OLT_REBOOT_DELAY);
+        }
 
-        for change in attribute_value_changes {
-            let notification = Response::attribute_value_change(
-                0,
-                change.class_id,
-                change.entity_id,
-                change.attribute_mask,
-                &change.value,
+        for test_result in test_results {
+            let notification = Response::test_result(
+                test_result.encoding,
+                test_result.tci,
+                test_result.class_id,
+                test_result.entity_id,
+                &test_result.body,
             )
-            .expect("MIB attribute value change fits a baseline OMCI PDU");
+            .expect("OMCI TestResult fits the negotiated OMCI PDU");
             if let Err(error) = socket.send(notification.as_bytes()) {
                 status.record_transport_error(&error.to_string());
                 if line_is_down(&error) {
@@ -219,6 +399,60 @@ pub fn run_agent(
                 }
                 return Err(error);
             }
+            if log_omci_hex != OmciHexLogMode::Off {
+                println!(
+                    "OMCI HEX TEST_RESULT class={} entity=0x{:04x} raw={}",
+                    test_result.class_id,
+                    test_result.entity_id,
+                    format_hex(notification.as_bytes())
+                );
+            }
         }
+
+        for change in attribute_value_changes {
+            let notification = Response::attribute_value_change(
+                request.encoding,
+                0,
+                change.class_id,
+                change.entity_id,
+                change.attribute_mask,
+                &change.value,
+            )
+            .expect("MIB attribute value change fits the negotiated OMCI PDU");
+            if let Err(error) = socket.send(notification.as_bytes()) {
+                status.record_transport_error(&error.to_string());
+                if line_is_down(&error) {
+                    break;
+                }
+                return Err(error);
+            }
+            if log_omci_hex != OmciHexLogMode::Off {
+                println!(
+                    "OMCI HEX AVC class={} entity=0x{:04x} mask=0x{:04x} raw={}",
+                    change.class_id,
+                    change.entity_id,
+                    change.attribute_mask,
+                    format_hex(notification.as_bytes())
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn olt_reboot_guard_allows_up_to_limit_and_resets_after_window() {
+        let mut guard = OltRebootGuard::default();
+        let t0 = Instant::now();
+        assert!(guard.allow(t0));
+        assert!(guard.allow(t0 + Duration::from_secs(60)));
+        assert!(guard.allow(t0 + Duration::from_secs(120)));
+        /* Fourth request inside the 10-minute window must be suppressed. */
+        assert!(!guard.allow(t0 + Duration::from_secs(180)));
+        /* Once the window expires, the counter resets cleanly. */
+        assert!(guard.allow(t0 + OLT_REBOOT_WINDOW));
     }
 }

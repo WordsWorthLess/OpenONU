@@ -389,6 +389,22 @@ def main() -> int:
             desc="rtl9617c-dpi use aes_prepareenckey for QUIC payload on Linux 7.4",
             strict=args.strict,
         )
+        patch_file(
+            rtl_feed / "luci-app-rtl9617c-qos-v2/kmod/dpi_proc.c",
+            marker="#include <linux/hex.h>",
+            old="#include <linux/kernel.h>\n",
+            new="#include <linux/kernel.h>\n#include <linux/hex.h>\n",
+            desc="rtl9617c-dpi include <linux/hex.h> for mac_pton on Linux 7.4",
+            strict=args.strict,
+        )
+        patch_file(
+            rtl_feed / "rtl9617c-wfo/kmod/wfo.c",
+            marker="#include <linux/hex.h>",
+            old="#include <linux/etherdevice.h>\n",
+            new="#include <linux/etherdevice.h>\n#include <linux/hex.h>\n",
+            desc="rtl9617c-wfo include <linux/hex.h> for mac_pton on Linux 7.4",
+            strict=args.strict,
+        )
 
         # 7c. openwrt-fttr: use OpenWrt native include/rust-package.mk so it works with
         #     CONFIG_RUST_TOOLCHAIN_PREBUILT=y (feeds/packages rust-values.mk sets @!USE_RUST_TOOLCHAIN)
@@ -449,10 +465,21 @@ def main() -> int:
             marker="$(CARGO_PKG_CONFIG_VARS)",
             old=(
                 "\t@test -x \"$(RTL9617C_CARGO)\" || { \\\n"
-                "\t\techo \"ERROR: Rust cargo not found (checked staging_dir, ~/.cargo/bin, PATH); install rustup + $(RTL9617C_RUST_TARGET) or pass RTL9617C_CARGO=...\" >&2; \\\n"
+                "\t\techo \"ERROR: Rust cargo not found (checked staging_dir, ~/.cargo/bin, PATH); install rustup + $(RTL9617C_RUST_TARGET) or pass RTL9617C_CARGO=... / RTL9617C_USE_HOST_RUST=1\" >&2; \\\n"
                 "\t\texit 1; \\\n"
                 "\t}\n"
-                "\tcd $(PKG_BUILD_DIR)/omci && RUSTC=\"$(dir $(RTL9617C_CARGO))rustc\" \\\n"
+                "\t@if [ ! -d \"$$(\"$(dir $(RTL9617C_CARGO))rustc\" --print sysroot 2>/dev/null)/lib/rustlib/$(RTL9617C_RUST_TARGET)\" ]; then \\\n"
+                "\t\tif [ -x \"$(RTL9617C_RUSTUP)\" ]; then \\\n"
+                "\t\t\techo \"rtl9617c-pon-control: installing Rust target $(RTL9617C_RUST_TARGET) via rustup...\" >&2; \\\n"
+                "\t\t\t\"$(RTL9617C_RUSTUP)\" target add \"$(RTL9617C_RUST_TARGET)\" || exit 1; \\\n"
+                "\t\telse \\\n"
+                "\t\t\techo \"ERROR: Rust stdlib for $(RTL9617C_RUST_TARGET) not found and rustup unavailable; install target or pass RTL9617C_USE_HOST_RUST=1\" >&2; \\\n"
+                "\t\t\texit 1; \\\n"
+                "\t\tfi; \\\n"
+                "\tfi\n"
+                "\tmkdir -p \"$(RTL9617C_CARGO_HOME)\"\n"
+                "\tcd $(PKG_BUILD_DIR)/omci && CARGO_HOME=\"$(RTL9617C_CARGO_HOME)\" \\\n"
+                "\t\tRUSTC=\"$(dir $(RTL9617C_CARGO))rustc\" \\\n"
                 "\t\tRUSTFLAGS=\"-C target-cpu=$(RTL9617C_RUST_CPU)\" $(RTL9617C_CARGO) build --release --locked \\\n"
                 "\t\t--target $(RTL9617C_RUST_TARGET)\n"
             ),
@@ -465,18 +492,8 @@ def main() -> int:
             strict=args.strict,
         )
 
-        # 7e. luci-app-rtl9617c-iptv-v2: rtp2httpd and msd_lite exist in ImmortalWrt
-        #     packages feed but not official OpenWrt packages; iptv-v2 already ships
-        #     its built-in rtl9617c-iptv-msd (default backend) + udpxy + omcproxy and
-        #     probes /usr/bin/{rtp2httpd,msd_lite} dynamically at runtime.
-        patch_file(
-            rtl_feed / "luci-app-rtl9617c-iptv-v2/Makefile",
-            marker="+rtl9617c-iptv-m2u-joiner +rtl9617c-iptv-msd +udpxy",
-            old="    +rtl9617c-iptv-m2u-joiner +rtl9617c-iptv-msd +rtp2httpd +msd_lite +udpxy \\\n",
-            new="    +rtl9617c-iptv-m2u-joiner +rtl9617c-iptv-msd +udpxy \\\n",
-            desc="luci-app-rtl9617c-iptv-v2 drop ImmortalWrt-only rtp2httpd/msd_lite DEPENDS",
-            strict=args.strict,
-        )
+        # 7e. luci-app-rtl9617c-iptv-v2: upstream rtl9617c-packages (>= 58855958) now
+        #     bundles net/rtp2httpd and net/msd_lite natively and gates them via Kconfig.
 
     # 7f. rtl9617c_toys: restore missing BuildPackage signature on luci-app-rtl9617c-client-stats
     toys_cs_mk = root / "feeds/rtl9617c_toys/luci-app-rtl9617c-client-stats/Makefile"
@@ -487,6 +504,187 @@ def main() -> int:
             old="include $(TOPDIR)/feeds/luci/luci.mk\n",
             new="include $(TOPDIR)/feeds/luci/luci.mk\n\n# call BuildPackage - OpenWrt buildroot signature\n",
             desc="luci-app-rtl9617c-client-stats add OpenWrt BuildPackage signature",
+            strict=args.strict,
+        )
+
+    # 8. Broadcom BCM685xx feed (crysister/bcm685xx-packages) Linux 7.4 fixes
+    bcm_feed = root / "feeds/bcm685xx"
+    if bcm_feed.is_dir():
+        # 8a. Linux 7.4 moved hex_to_bin() and mac_pton() declarations to <linux/hex.h>
+        patch_file(
+            bcm_feed / "bcm6856-pon/kmod/bcm6856_pon_bob.c",
+            marker="#include <linux/hex.h>",
+            old="#include <linux/errno.h>\n#include <linux/i2c.h>\n",
+            new="#include <linux/errno.h>\n#include <linux/hex.h>\n#include <linux/i2c.h>\n",
+            desc="bcm6856-pon bob include <linux/hex.h> for hex_to_bin on Linux 7.4",
+            strict=args.strict,
+        )
+        patch_file(
+            bcm_feed / "bcm6856-pon/kmod/bcm6856_pon_main.c",
+            marker="#include <linux/hex.h>",
+            old="#include <linux/fs.h>\n#include <linux/interrupt.h>\n",
+            new="#include <linux/fs.h>\n#include <linux/hex.h>\n#include <linux/interrupt.h>\n",
+            desc="bcm6856-pon main include <linux/hex.h> for hex_to_bin/mac_pton on Linux 7.4",
+            strict=args.strict,
+        )
+        patch_file(
+            bcm_feed / "bcm6856-rnr-offload/kmod/bcm6856_natc.c",
+            marker="#include <linux/hex.h>",
+            old="#include <linux/gfp.h>\n#include <linux/if_arp.h>\n",
+            new="#include <linux/gfp.h>\n#include <linux/hex.h>\n#include <linux/if_arp.h>\n",
+            desc="bcm6856-rnr-offload include <linux/hex.h> for mac_pton on Linux 7.4",
+            strict=args.strict,
+        )
+
+        # 8b. Linux 7.4 replaced struct crypto_aes_ctx + aes_expandkey() with
+        #     struct aes_enckey + aes_prepareenckey() in <crypto/aes.h>
+        ngpon_c = bcm_feed / "bcm6856-pon/kmod/bcm6856_pon_ngpon.c"
+        patch_file(
+            ngpon_c,
+            marker="#include <linux/version.h>",
+            old="#include <crypto/aes.h>\n",
+            new="#include <linux/version.h>\n#include <crypto/aes.h>\n",
+            desc="bcm6856-pon ngpon include <linux/version.h> for Linux 7.4 AES API",
+            strict=args.strict,
+        )
+        patch_file(
+            ngpon_c,
+            marker="ngpon_compute_cmac_k2_aes74",
+            old=(
+                "static int ngpon_compute_cmac_k2(const u8 key[16], u8 k2[16])\n"
+                "{\n"
+                "\tstruct crypto_aes_ctx ctx;\n"
+                "\tu8 zero[16] = { 0 };\n"
+                "\tu8 l[16], k1[16];\n"
+                "\tint ret;\n"
+                "\n"
+                "\tret = aes_expandkey(&ctx, key, AES_KEYSIZE_128);\n"
+            ),
+            new=(
+                "static int ngpon_compute_cmac_k2(const u8 key[16], u8 k2[16])\n"
+                "{\n"
+                "\t/* ngpon_compute_cmac_k2_aes74 */\n"
+                "#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)\n"
+                "\tstruct aes_enckey ctx;\n"
+                "#else\n"
+                "\tstruct crypto_aes_ctx ctx;\n"
+                "#endif\n"
+                "\tu8 zero[16] = { 0 };\n"
+                "\tu8 l[16], k1[16];\n"
+                "\tint ret;\n"
+                "\n"
+                "#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)\n"
+                "\tret = aes_prepareenckey(&ctx, key, AES_KEYSIZE_128);\n"
+                "#else\n"
+                "\tret = aes_expandkey(&ctx, key, AES_KEYSIZE_128);\n"
+                "#endif\n"
+            ),
+            desc="bcm6856-pon ngpon_compute_cmac_k2 Linux 7.4 AES API",
+            strict=args.strict,
+        )
+        patch_file(
+            ngpon_c,
+            marker="ngpon_aes_cmac128_aes74",
+            old=(
+                "static int ngpon_aes_cmac128(const u8 key[16], const u8 *msg, size_t len,\n"
+                "\t\t\t     u8 mac_out[16])\n"
+                "{\n"
+                "\tstruct crypto_aes_ctx ctx;\n"
+                "\tu8 zero[16] = { 0 };\n"
+                "\tu8 l[16], k1[16], k2[16], block[16], x[16] = { 0 };\n"
+                "\tsize_t n_blocks, i, j, rem;\n"
+                "\tbool complete;\n"
+                "\tint ret;\n"
+                "\n"
+                "\tret = aes_expandkey(&ctx, key, AES_KEYSIZE_128);\n"
+            ),
+            new=(
+                "static int ngpon_aes_cmac128(const u8 key[16], const u8 *msg, size_t len,\n"
+                "\t\t\t     u8 mac_out[16])\n"
+                "{\n"
+                "\t/* ngpon_aes_cmac128_aes74 */\n"
+                "#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)\n"
+                "\tstruct aes_enckey ctx;\n"
+                "#else\n"
+                "\tstruct crypto_aes_ctx ctx;\n"
+                "#endif\n"
+                "\tu8 zero[16] = { 0 };\n"
+                "\tu8 l[16], k1[16], k2[16], block[16], x[16] = { 0 };\n"
+                "\tsize_t n_blocks, i, j, rem;\n"
+                "\tbool complete;\n"
+                "\tint ret;\n"
+                "\n"
+                "#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)\n"
+                "\tret = aes_prepareenckey(&ctx, key, AES_KEYSIZE_128);\n"
+                "#else\n"
+                "\tret = aes_expandkey(&ctx, key, AES_KEYSIZE_128);\n"
+                "#endif\n"
+            ),
+            desc="bcm6856-pon ngpon_aes_cmac128 Linux 7.4 AES API",
+            strict=args.strict,
+        )
+
+        # 8c. Linux 7.4 embeds struct freq_qos_request max_freq_req by value
+        #     inside struct cpufreq_policy instead of holding a pointer.
+        sys_c = bcm_feed / "bcm6856-sys/kmod/bcm6856_sys.c"
+        patch_file(
+            sys_c,
+            marker="#include <linux/version.h>",
+            old="#include <linux/sysfs.h>\n#include <linux/workqueue.h>\n",
+            new="#include <linux/sysfs.h>\n#include <linux/version.h>\n#include <linux/workqueue.h>\n",
+            desc="bcm6856-sys include <linux/version.h> for Linux 7.4 cpufreq max_freq_req API",
+            strict=args.strict,
+        )
+        patch_file(
+            sys_c,
+            marker="bcm6856_turbo_work_max_freq_req74",
+            old=(
+                "\t\tif (policy->max_freq_req) {\n"
+                "\t\t\ts32 prio = policy->max_freq_req->pnode.prio;\n"
+                "\n"
+                "\t\t\tuser_max_khz = (prio == FREQ_QOS_MAX_DEFAULT_VALUE || prio <= 0) ?\n"
+                "\t\t\t\t       policy->cpuinfo.max_freq : (u32)prio;\n"
+            ),
+            new=(
+                "\t\t/* bcm6856_turbo_work_max_freq_req74 */\n"
+                "#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)\n"
+                "\t\tif (freq_qos_request_active(&policy->max_freq_req)) {\n"
+                "\t\t\ts32 prio = policy->max_freq_req.pnode.prio;\n"
+                "#else\n"
+                "\t\tif (policy->max_freq_req) {\n"
+                "\t\t\ts32 prio = policy->max_freq_req->pnode.prio;\n"
+                "#endif\n"
+                "\n"
+                "\t\t\tuser_max_khz = (prio == FREQ_QOS_MAX_DEFAULT_VALUE || prio <= 0) ?\n"
+                "\t\t\t\t       policy->cpuinfo.max_freq : (u32)prio;\n"
+            ),
+            desc="bcm6856-sys bcm6856_turbo_work_fn Linux 7.4 max_freq_req value access",
+            strict=args.strict,
+        )
+        patch_file(
+            sys_c,
+            marker="bcm6856_turbo_show_max_freq_req74",
+            old=(
+                "\t\tif (policy->max_freq_req) {\n"
+                "\t\t\ts32 prio = policy->max_freq_req->pnode.prio;\n"
+                "\n"
+                "\t\t\tumax_mhz = (prio == FREQ_QOS_MAX_DEFAULT_VALUE || prio <= 0) ?\n"
+                "\t\t\t\t   (policy->cpuinfo.max_freq / 1000U) : ((u32)prio / 1000U);\n"
+            ),
+            new=(
+                "\t\t/* bcm6856_turbo_show_max_freq_req74 */\n"
+                "#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)\n"
+                "\t\tif (freq_qos_request_active(&policy->max_freq_req)) {\n"
+                "\t\t\ts32 prio = policy->max_freq_req.pnode.prio;\n"
+                "#else\n"
+                "\t\tif (policy->max_freq_req) {\n"
+                "\t\t\ts32 prio = policy->max_freq_req->pnode.prio;\n"
+                "#endif\n"
+                "\n"
+                "\t\t\tumax_mhz = (prio == FREQ_QOS_MAX_DEFAULT_VALUE || prio <= 0) ?\n"
+                "\t\t\t\t   (policy->cpuinfo.max_freq / 1000U) : ((u32)prio / 1000U);\n"
+            ),
+            desc="bcm6856-sys turbo_ctrl_show Linux 7.4 max_freq_req value access",
             strict=args.strict,
         )
 

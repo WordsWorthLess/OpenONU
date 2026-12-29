@@ -45,15 +45,22 @@
 #define MAX_UDP_PKT		1600
 #define TX_COALESCE_BYTES	(16U * 1024U)
 #define TX_COALESCE_MS		8ULL
+#define MCAST_PACE_NS		4000000L
 #define TX_CHUNK_MAX		(128U * 1024U)
 #define HTTP_REQ_MAX		2048
 #define HTTP_HDR_OUT_MAX	1024
+#define PLAYLIST_PATH		"/var/run/zte-iptv-msd/playlist.m3u"
+#define PLAYER_HTML_PATH	"/usr/share/zte-iptv-msd/player.html"
+#define MPEGTS_JS_PATH		"/usr/share/zte-iptv-msd/mpegts.min.js"
+#define EXT_PLAYLIST_SCRIPT	"/usr/libexec/zte-iptv-playlist"
+#define EXT_PLAYLIST_FETCHER	"/usr/libexec/zte-iptv-playlist.uc"
 #define RTSP_BUF_MAX		8192
 #define RTSP_RING_SIZE		(512U * 1024U)
 
 enum ep_kind {
 	EP_LISTEN = 1,
 	EP_TIMER,
+	EP_PACE,
 	EP_HUB_MCAST,
 	EP_HUB_FCC_RTP,
 	EP_HUB_FCC_RTCP,
@@ -93,6 +100,15 @@ enum fcc_state {
 	FCC_MCAST_ACTIVE,
 };
 
+#define FCC_PEND_CAP 1024U
+#define FCC_PEND_PKT_MAX 1500U
+
+struct fcc_pend_pkt {
+	uint16_t seq;
+	uint16_t len;
+	uint8_t data[FCC_PEND_PKT_MAX];
+};
+
 struct msd_ctx;
 struct http_client;
 
@@ -117,14 +133,23 @@ struct channel_hub {
 	uint64_t fcc_rtcp_gen;
 
 	bool mcast_joined;
+	bool mcast_paced;
 	bool have_seq;
 	uint16_t last_seq;
+	bool fcc_accepted;
 	int fcc_redirects;
 	uint64_t fcc_start_ms;
+	uint64_t fcc_last_rx_ms;
+	uint64_t fcc_sync_start_ms;
 	uint64_t fcc_fallback_ms;
 	uint64_t next_rejoin_ms;
 	uint64_t next_join_retry_ms;
 	int join_fail_count;
+
+	struct fcc_pend_pkt *mcast_pend;
+	uint32_t pend_head;
+	uint32_t pend_count;
+	size_t pend_bytes;
 
 	uint8_t *ring;
 	size_t ring_size;
@@ -246,12 +271,14 @@ struct msd_ctx {
 	int ep_fd;
 	int listen_fd;
 	int tmr_fd;
+	int pace_fd;
 	uint64_t ep_gen;
 
 	uint64_t start_ms;
 	uint64_t last_rate_ms;
 	int active_clients;
 	int pending_flush_hubs;
+	int paced_hubs;
 
 	struct channel_hub hubs[MAX_HUBS];
 	struct http_client clients[MAX_CLIENTS_CAP];
@@ -440,6 +467,52 @@ static void hub_detach_client(struct channel_hub *h, struct http_client *c)
 		h->client_count--;
 }
 
+static void msd_update_pace_timer(struct msd_ctx *ctx)
+{
+	if (!ctx || ctx->pace_fd < 0)
+		return;
+	struct itimerspec its;
+	memset(&its, 0, sizeof(its));
+	if (ctx->paced_hubs > 0) {
+		its.it_interval.tv_nsec = MCAST_PACE_NS;
+		its.it_value.tv_nsec = MCAST_PACE_NS;
+	}
+	(void)timerfd_settime(ctx->pace_fd, 0, &its, NULL);
+}
+
+static void hub_set_mcast_paced(struct channel_hub *h, bool paced)
+{
+	if (!h || !h->ctx || h->mcast_paced == paced)
+		return;
+	if (paced) {
+		if (h->mcast_fd < 0 || h->mcast_gen == 0)
+			return;
+		struct epoll_event ev = {
+			.events = 0,
+			.data.u64 = ep_make_token(EP_HUB_MCAST, h->slot, h->mcast_gen),
+		};
+		if (epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_MOD, h->mcast_fd, &ev) < 0)
+			return;
+		h->mcast_paced = true;
+		h->ctx->paced_hubs++;
+		if (h->ctx->paced_hubs == 1)
+			msd_update_pace_timer(h->ctx);
+	} else {
+		h->mcast_paced = false;
+		if (h->ctx->paced_hubs > 0)
+			h->ctx->paced_hubs--;
+		if (h->mcast_fd >= 0 && h->mcast_gen != 0) {
+			struct epoll_event ev = {
+				.events = EPOLLIN,
+				.data.u64 = ep_make_token(EP_HUB_MCAST, h->slot, h->mcast_gen),
+			};
+			(void)epoll_ctl(h->ctx->ep_fd, EPOLL_CTL_MOD, h->mcast_fd, &ev);
+		}
+		if (h->ctx->paced_hubs == 0)
+			msd_update_pace_timer(h->ctx);
+	}
+}
+
 static void hub_clear_pending_tx(struct channel_hub *h)
 {
 	if (h->pending_tx_bytes > 0) {
@@ -503,6 +576,64 @@ static int flush_pending_hubs(struct msd_ctx *ctx, bool force_all)
 }
 
 /* ==================== FCC State Machine & Multicast Socket ==================== */
+
+static void hub_free_mcast_pend(struct channel_hub *h)
+{
+	if (h->mcast_pend) {
+		free(h->mcast_pend);
+		h->mcast_pend = NULL;
+	}
+	h->pend_head = 0;
+	h->pend_count = 0;
+	h->pend_bytes = 0;
+}
+
+static bool hub_pend_push(struct channel_hub *h, uint16_t seq, const uint8_t *data, size_t len)
+{
+	if (len == 0 || len > FCC_PEND_PKT_MAX)
+		return false;
+	/* Keep total buffered multicast <= half the client ring so draining on cutover
+	 * cannot overflow ring_size and trip drop_slow_clients disconnects. */
+	size_t max_bytes = h->ring_size / 2U;
+	if (h->pend_count >= FCC_PEND_CAP || h->pend_bytes + len > max_bytes)
+		return false;
+	if (!h->mcast_pend) {
+		h->mcast_pend = malloc(sizeof(*h->mcast_pend) * FCC_PEND_CAP);
+		if (!h->mcast_pend)
+			return false;
+		h->pend_head = 0;
+		h->pend_count = 0;
+		h->pend_bytes = 0;
+	}
+	uint32_t idx = (h->pend_head + h->pend_count) % FCC_PEND_CAP;
+	h->mcast_pend[idx].seq = seq;
+	h->mcast_pend[idx].len = (uint16_t)len;
+	memcpy(h->mcast_pend[idx].data, data, len);
+	h->pend_count++;
+	h->pend_bytes += len;
+	return true;
+}
+
+static size_t hub_drain_mcast_pend(struct channel_hub *h)
+{
+	size_t drained = 0;
+	while (h->mcast_pend && h->pend_count > 0) {
+		struct fcc_pend_pkt *p = &h->mcast_pend[h->pend_head];
+		h->pend_head = (h->pend_head + 1U) % FCC_PEND_CAP;
+		h->pend_count--;
+		if (h->have_seq) {
+			int16_t diff = (int16_t)(p->seq - h->last_seq);
+			if (diff <= 0 && diff > -2000)
+				continue;
+		}
+		h->last_seq = p->seq;
+		h->have_seq = true;
+		hub_append_ts(h, p->data, p->len);
+		drained += p->len;
+	}
+	hub_free_mcast_pend(h);
+	return drained;
+}
 
 static void hub_close_fcc(struct channel_hub *h, bool send_term)
 {
@@ -808,15 +939,26 @@ static int hub_start_fcc(struct channel_hub *h)
 
 	uint64_t now = mono_ms();
 	h->fcc_st = FCC_REQ_SENT;
+	h->fcc_accepted = false;
 	h->fcc_start_ms = now;
+	h->fcc_last_rx_ms = now;
+	h->fcc_sync_start_ms = 0;
 	h->fcc_fallback_ms = now + 450ULL;
 	hub_send_fcc_request(h);
 	return 0;
 }
 
+static size_t hub_finish_fcc_sync(struct channel_hub *h)
+{
+	hub_close_fcc(h, true);
+	h->fcc_st = FCC_MCAST_ACTIVE;
+	return hub_drain_mcast_pend(h);
+}
+
 static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 {
 	uint64_t gen = is_fcc ? h->fcc_rtp_gen : h->mcast_gen;
+	size_t total_pkts = 0;
 
 	if (!h->used || !h->ring || fd < 0 || gen == 0)
 		return;
@@ -829,6 +971,7 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 		int n = recvmmsg(fd, g_rx_msgs, BATCH_PKTS, MSG_DONTWAIT, NULL);
 		if (n <= 0)
 			break;
+		total_pkts += (size_t)n;
 
 		size_t batch_bytes = 0;
 		for (int i = 0; i < n; i++) {
@@ -845,6 +988,7 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 			size_t pay_len = plen - hdr;
 
 			if (is_fcc) {
+				h->fcc_last_rx_ms = mono_ms();
 				if (h->fcc_st == FCC_REQ_SENT)
 					h->fcc_st = FCC_UNICAST;
 				if (has_seq) {
@@ -853,6 +997,36 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 				}
 				hub_append_ts(h, pkt + hdr, pay_len);
 				batch_bytes += pay_len;
+
+				/* During FCC_SYNCING, check if unicast just caught up to buffered multicast */
+				if (h->fcc_st == FCC_SYNCING && h->have_seq && h->mcast_pend && h->pend_count > 0) {
+					while (h->pend_count > 0) {
+						int16_t d = (int16_t)(h->mcast_pend[h->pend_head].seq - h->last_seq);
+						if (d <= 0 && d > -2000) {
+							size_t plen_p = h->mcast_pend[h->pend_head].len;
+							h->pend_bytes = h->pend_bytes >= plen_p ? (h->pend_bytes - plen_p) : 0;
+							h->pend_head = (h->pend_head + 1U) % FCC_PEND_CAP;
+							h->pend_count--;
+						} else {
+							break;
+						}
+					}
+					if (h->pend_count > 0) {
+						int16_t d = (int16_t)(h->mcast_pend[h->pend_head].seq - h->last_seq);
+						if (d == 1) {
+							char mstr[INET_ADDRSTRLEN];
+							inet_ntop(AF_INET, &h->mcast_addr, mstr, sizeof(mstr));
+							syslog(LOG_INFO,
+							       "FCC seamless handoff group=%s:%u seq=%u->%u pend=%u",
+							       mstr, (unsigned int)h->mcast_port,
+							       (unsigned int)h->last_seq,
+							       (unsigned int)h->mcast_pend[h->pend_head].seq,
+							       (unsigned int)h->pend_count);
+							batch_bytes += hub_finish_fcc_sync(h);
+							break;
+						}
+					}
+				}
 			} else {
 				/* Multicast packet arrived */
 				if (h->fcc_st != FCC_OFF && h->fcc_st != FCC_MCAST_ACTIVE) {
@@ -860,9 +1034,29 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 						int16_t diff = (int16_t)(seq - h->last_seq);
 						if (diff <= 0 && diff > -2000)
 							continue; /* Deduplicate overlap */
+						if (diff > 1 && diff < 8000) {
+							/* Multicast is still ahead of unicast: buffer while FCC catches up */
+							if (hub_pend_push(h, seq, pkt + hdr, pay_len))
+								continue;
+							/* Pending buffer full: cut over cleanly now */
+							batch_bytes += hub_finish_fcc_sync(h);
+						} else if (diff == 1) {
+							/* Exact next packet: emit before draining any buffered ahead packets */
+							h->last_seq = seq;
+							h->have_seq = true;
+							hub_append_ts(h, pkt + hdr, pay_len);
+							batch_bytes += pay_len;
+							batch_bytes += hub_finish_fcc_sync(h);
+							continue;
+						} else {
+							/* Unrelated sequence jump: discard stale buffer and switch */
+							hub_free_mcast_pend(h);
+							hub_close_fcc(h, true);
+							h->fcc_st = FCC_MCAST_ACTIVE;
+						}
+					} else {
+						batch_bytes += hub_finish_fcc_sync(h);
 					}
-					hub_close_fcc(h, true);
-					h->fcc_st = FCC_MCAST_ACTIVE;
 				}
 				if (has_seq) {
 					h->last_seq = seq;
@@ -903,6 +1097,15 @@ static void hub_on_udp_readable(struct channel_hub *h, int fd, bool is_fcc)
 		if (n < BATCH_PKTS)
 			break;
 	}
+
+	if (!is_fcc && h->used && h->ring && h->mcast_fd == fd && h->mcast_gen == gen) {
+		if (total_pkts > 0 &&
+		    (h->fcc_st == FCC_OFF || h->fcc_st == FCC_MCAST_ACTIVE)) {
+			hub_set_mcast_paced(h, true);
+		} else if (total_pkts == 0 && h->mcast_paced) {
+			hub_set_mcast_paced(h, false);
+		}
+	}
 }
 
 static uint32_t read_be32(const uint8_t *p)
@@ -929,6 +1132,9 @@ static void hub_on_fcc_rtcp(struct channel_hub *h)
 		uint8_t fmt = buf[0] & 0x1fU;
 
 		if (fmt == 3U && n >= 36) {
+			/* Ignore duplicate/late FMT=3 once unicast burst or sync is already active */
+			if (h->fcc_st != FCC_REQ_SENT)
+				continue;
 			/* Standard 36-byte Huawei/ZTE/Unicom FMT=3 FCC Response */
 			uint8_t result = buf[12];
 			uint8_t action = buf[13];
@@ -954,6 +1160,10 @@ static void hub_on_fcc_rtcp(struct channel_hub *h)
 			}
 
 			if (action == 3U) {
+				/* Deduplicate repeated UDP redirect packets pointing to the same server */
+				uint16_t eff_port = sig_port > 0 ? sig_port : h->fcc_srv_port;
+				if (server_ip.s_addr == h->fcc_srv_addr.s_addr && eff_port == h->fcc_srv_port)
+					continue;
 				/* Redirect to media FCC server */
 				if (h->fcc_redirects < 3 && server_ip.s_addr != 0) {
 					h->fcc_srv_addr = server_ip;
@@ -977,13 +1187,16 @@ static void hub_on_fcc_rtcp(struct channel_hub *h)
 					return;
 				}
 			} else if (action == 2U) {
+				/* Deduplicate repeated UDP accept packets */
+				if (h->fcc_accepted)
+					continue;
+				h->fcc_accepted = true;
 				/* Accept unicast burst; record media server endpoint for later FMT=5 */
 				if (server_ip.s_addr != 0)
 					h->fcc_srv_addr = server_ip;
 				if (sig_port > 0)
 					h->fcc_srv_port = sig_port;
-				if (h->fcc_st == FCC_REQ_SENT)
-					h->fcc_fallback_ms = mono_ms() + 450ULL;
+				h->fcc_fallback_ms = mono_ms() + 450ULL;
 				syslog(LOG_INFO,
 				       "FCC accepted unicast burst group=%s:%u server=%s:%u media_port=%u valid_time=%" PRIu32 " speed=%" PRIu32 " speed_after_sync=%" PRIu32,
 				       mstr, (unsigned int)h->mcast_port,
@@ -1001,6 +1214,8 @@ static void hub_on_fcc_rtcp(struct channel_hub *h)
 				return;
 			}
 		} else if (fmt == 3U && n >= 20) {
+			if (h->fcc_st != FCC_REQ_SENT)
+				continue;
 			/* Legacy non-36B FMT=3 fallback redirect parsing */
 			uint8_t result = buf[12];
 			if (result != 0 && result != 1) {
@@ -1024,8 +1239,16 @@ static void hub_on_fcc_rtcp(struct channel_hub *h)
 			}
 		} else if (fmt == 4U) {
 			/* FMT=4: Sync Notification -> Join multicast group now! */
-			h->fcc_st = FCC_SYNCING;
-			(void)hub_join_multicast(h);
+			if (h->fcc_st == FCC_REQ_SENT || h->fcc_st == FCC_UNICAST) {
+				h->fcc_st = FCC_SYNCING;
+				h->fcc_sync_start_ms = mono_ms();
+				syslog(LOG_INFO,
+				       "FCC FMT=4 sync group=%s:%u elapsed=%llums last_seq=%u",
+				       mstr, (unsigned int)h->mcast_port,
+				       (unsigned long long)(h->fcc_sync_start_ms - h->fcc_start_ms),
+				       (unsigned int)h->last_seq);
+				(void)hub_join_multicast(h);
+			}
 		} else {
 			syslog(LOG_NOTICE,
 			       "FCC RTCP unexpected fmt=%u pt=%u bytes=%zd group=%s:%u",
@@ -1106,7 +1329,9 @@ static void hub_release_if_unused(struct channel_hub *h)
 	if (!h || !h->used || h->client_count > 0)
 		return;
 	hub_clear_pending_tx(h);
+	hub_set_mcast_paced(h, false);
 	h->clients_head = NULL;
+	hub_free_mcast_pend(h);
 	hub_close_fcc(h, h->fcc_st == FCC_UNICAST || h->fcc_st == FCC_SYNCING);
 	if (h->igmp_fd >= 0) {
 		close(h->igmp_fd);
@@ -1576,6 +1801,81 @@ static void json_append_escaped(char *buf, size_t cap, size_t *pos, const char *
 	}
 }
 
+static bool ext_playlist_installed(void)
+{
+	return access(EXT_PLAYLIST_SCRIPT, X_OK) == 0 &&
+	       access(EXT_PLAYLIST_FETCHER, R_OK) == 0;
+}
+
+static bool ext_player_installed(void)
+{
+	return access(PLAYER_HTML_PATH, R_OK) == 0 &&
+	       access(MPEGTS_JS_PATH, R_OK) == 0;
+}
+
+static char *read_file_alloc(const char *path, size_t *out_len, size_t max_len)
+{
+	FILE *fp = fopen(path, "rb");
+	if (!fp)
+		return NULL;
+	if (fseek(fp, 0, SEEK_END) != 0) {
+		fclose(fp);
+		return NULL;
+	}
+	long sz = ftell(fp);
+	if (sz <= 0 || (size_t)sz > max_len) {
+		fclose(fp);
+		return NULL;
+	}
+	rewind(fp);
+	char *buf = malloc((size_t)sz + 1U);
+	if (!buf) {
+		fclose(fp);
+		return NULL;
+	}
+	size_t n = fread(buf, 1U, (size_t)sz, fp);
+	fclose(fp);
+	if (n == 0) {
+		free(buf);
+		return NULL;
+	}
+	buf[n] = '\0';
+	*out_len = n;
+	return buf;
+}
+
+static bool line_contains(const char *s, size_t len, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	if (nlen == 0 || nlen > len)
+		return false;
+	for (size_t i = 0; i + nlen <= len; i++) {
+		if (memcmp(s + i, needle, nlen) == 0)
+			return true;
+	}
+	return false;
+}
+
+static void url_encode_append(char *out, size_t cap, size_t *pos, const char *s)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+		unsigned char ch = *p;
+		if ((ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') ||
+		    (ch >= 'a' && ch <= 'z') || ch == '-' || ch == '_' ||
+		    ch == '.' || ch == '~') {
+			if (*pos + 1U < cap)
+				out[(*pos)++] = (char)ch;
+		} else if (*pos + 3U < cap) {
+			out[(*pos)++] = '%';
+			out[(*pos)++] = hex[(ch >> 4) & 0x0fU];
+			out[(*pos)++] = hex[ch & 0x0fU];
+		}
+	}
+	if (cap > 0 && *pos < cap)
+		out[*pos] = '\0';
+}
+
 static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *out_len)
 {
 	size_t cap = 16384U;
@@ -1649,13 +1949,34 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 		}
 		buf_appendf(buf, cap, &pos, "]}\n");
 	} else {
+		bool has_pl = ext_playlist_installed();
+		bool has_player = ext_player_installed();
+		const char *pl_css = has_pl
+			? ".m3u{margin:14px 0;padding:12px 14px;border:1px solid #b6d4fe;border-radius:8px;background:#eef5ff;line-height:1.7}"
+			  ".m3u a{font-weight:600}.chlist{margin-top:8px;font-size:13px;color:#444}"
+			  ".chlist a{display:inline-block;margin:2px 6px 2px 0;padding:2px 6px;border:1px solid #d0d7de;border-radius:4px;text-decoration:none}"
+			: "";
 		buf_appendf(buf, cap, &pos,
 			"<!doctype html><html><head><meta charset='utf-8'>"
 			"<title>zte-iptv-msd Status</title>"
 			"<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 16px}"
 			"table{width:100%%;border-collapse:collapse;margin-top:12px}"
-			"th,td{border:1px solid #ddd;padding:8px;text-align:left;font-size:14px}</style></head><body>"
-			"<h2>zte-iptv-msd Stream Hub</h2>"
+			"th,td{border:1px solid #ddd;padding:8px;text-align:left;font-size:14px}"
+			"%s</style></head><body>"
+			"<h2>zte-iptv-msd Stream Hub</h2>", pl_css);
+		if (has_pl) {
+			buf_appendf(buf, cap, &pos,
+				"<div class='m3u'><b>IPTV 播放列表 / M3U：</b> "
+				"<a href='/playlist.m3u' data-token-url='/playlist.m3u'>/playlist.m3u</a>"
+				" &nbsp;<small>备用：<a href='/iptv.m3u' data-token-url='/iptv.m3u'>/iptv.m3u</a>"
+				" · 可在 PotPlayer / VLC 中打开或下载</small>"
+				"<div id='chlist' class='chlist'>正在加载频道列表...</div>"
+				"<div style='font-size:12px;color:#555;margin-top:6px'>%s</div></div>",
+				has_player
+					? "点击频道可在浏览器网页播放器打开（需支持 H.264/MSE；4K HEVC 可能无法解码，请用 PotPlayer / VLC）。"
+					: "点击频道可直接打开单播流（请在 PotPlayer / VLC 中播放）。");
+		}
+		buf_appendf(buf, cap, &pos,
 			"<p>Uptime: %" PRIu64 "s &middot; Multicast IF: <b>%s</b> &middot; IGMP IF: <b>%s</b> &middot; Unicast/FCC IF: <b>%s</b> "
 			"&middot; Active Channels: <b>%d</b> &middot; Clients: <b>%d</b> &middot; Bitrate: <b>%.2f Mbps</b></p>"
 			"<table><tr><th>Channel / Target</th><th>State</th><th>Clients</th><th>Bitrate</th><th>Transferred</th></tr>",
@@ -1677,7 +1998,35 @@ static char *render_status_payload(struct msd_ctx *ctx, bool as_html, size_t *ou
 				h->client_count, (double)h->bitrate_kbps / 1000.0,
 				(double)h->total_bytes / 1048576.0);
 		}
-		buf_appendf(buf, cap, &pos, "</table></body></html>\n");
+		buf_appendf(buf, cap, &pos, "</table>");
+		if (has_pl) {
+			buf_appendf(buf, cap, &pos, "%s",
+				"<script>(function(){"
+				"function P(n){try{return new URLSearchParams(window.location.search).get(n)||'';}catch(e){return '';}}"
+				"var T=P('token')||P('r2h-token')||'';"
+				"function W(u){if(!T)return u;if(/[?&](token|r2h-token)=/.test(u))return u;"
+				"return u+(u.indexOf('?')>=0?'&':'?')+'token='+encodeURIComponent(T);}"
+				"var L=document.querySelectorAll('[data-token-url]');"
+				"for(var i=0;i<L.length;i++)L[i].setAttribute('href',W(L[i].getAttribute('data-token-url')));");
+			buf_appendf(buf, cap, &pos, "var C=%d;", has_player ? 1 : 0);
+			buf_appendf(buf, cap, &pos, "%s",
+				"fetch(W('/playlist.m3u')).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.text();})"
+				".then(function(t){var b=document.getElementById('chlist');if(!b)return;b.textContent='';"
+				"var ls=t.split(/\\r?\\n/),name='',n=0;"
+				"for(var i=0;i<ls.length;i++){var l=ls[i];"
+				"if(l.indexOf('#EXTINF')===0){var p=l.lastIndexOf(',');name=p>=0?l.substring(p+1):'';}"
+				"else if(l.indexOf('http://')===0||l.indexOf('https://')===0){n++;"
+				"var x=l.indexOf('/rtp/');if(x<0)x=l.indexOf('/udp/');var s=x>=0?l.substring(x):l;"
+				"var a=document.createElement('a');"
+				"a.href=C?W('/player?url='+encodeURIComponent(s)+'&name='+encodeURIComponent(name||s)):W(s);"
+				"a.target='_blank';a.rel='noopener noreferrer';"
+				"a.title=C?'在浏览器网页播放器中打开':'直接打开单播流';a.textContent=name||s;b.appendChild(a);name='';}}"
+				"if(!n)b.textContent='playlist.m3u 尚未生成，请在插件「单播转换 → 播放列表获取」中刷新。';"
+				"}).catch(function(e){var b=document.getElementById('chlist');"
+				"if(b)b.textContent='playlist.m3u 尚未生成或加载失败'+(e&&e.message?'（'+e.message+'）':'');});"
+				"})();</script>");
+		}
+		buf_appendf(buf, cap, &pos, "</body></html>\n");
 	}
 
 	*out_len = pos;
@@ -1853,6 +2202,17 @@ static void flush_client_stream(struct http_client *c)
 	ep_update_client(c, EPOLLIN | EPOLLRDHUP);
 }
 
+static int hex_val(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
 static bool extract_query_param(const char *query, const char *key,
 				char *out, size_t out_sz)
 {
@@ -1865,10 +2225,22 @@ static bool extract_query_param(const char *query, const char *key,
 			p += klen + 1U;
 			const char *amp = strchr(p, '&');
 			size_t vlen = amp ? (size_t)(amp - p) : strlen(p);
-			if (vlen >= out_sz)
-				vlen = out_sz - 1U;
-			memcpy(out, p, vlen);
-			out[vlen] = '\0';
+			size_t i = 0, o = 0;
+			while (i < vlen && o + 1U < out_sz) {
+				char ch = p[i++];
+				if (ch == '%' && i + 1U < vlen) {
+					int hi = hex_val(p[i]);
+					int lo = hex_val(p[i + 1U]);
+					if (hi >= 0 && lo >= 0) {
+						ch = (char)((hi << 4) | lo);
+						i += 2U;
+					}
+				}
+				if (ch == '\0')
+					break;
+				out[o++] = ch;
+			}
+			out[o] = '\0';
 			return true;
 		}
 		const char *amp = strchr(p, '&');
@@ -1902,6 +2274,137 @@ static bool parse_ip_port(const char *s, struct in_addr *ip_out, uint16_t *port_
 	return true;
 }
 
+static bool serve_static_file(struct http_client *c, const char *file_path,
+			      const char *content_type, const char *cache_control,
+			      size_t max_len, bool is_head)
+{
+	size_t len = 0;
+	char *body = read_file_alloc(file_path, &len, max_len);
+	if (!body)
+		return false;
+	c->static_body = body;
+	c->static_len = is_head ? 0 : len;
+	c->static_sent = 0;
+	c->mode = CLI_STATIC_RESP;
+	c->hdr_sent = 0;
+	c->hdr_len = (size_t)snprintf(c->hdr_buf, sizeof(c->hdr_buf),
+		"HTTP/1.1 200 OK\r\n"
+		"Server: zte-iptv-msd/1.0\r\n"
+		"Content-Type: %s\r\n"
+		"Cache-Control: %s\r\n"
+		"Connection: close\r\n"
+		"Content-Length: %zu\r\n\r\n",
+		content_type, cache_control, len);
+	flush_client_stream(c);
+	return true;
+}
+
+static bool serve_playlist(struct http_client *c, bool is_head)
+{
+	size_t plen = 0;
+	char *pbody = read_file_alloc(PLAYLIST_PATH, &plen, 4U * 1024U * 1024U);
+	if (!pbody)
+		return false;
+
+	char *body = pbody;
+	size_t blen = plen;
+
+	if (c->ctx->token[0]) {
+		char etok[288] = "";
+		size_t tpos = 0;
+		url_encode_append(etok, sizeof(etok), &tpos, c->ctx->token);
+
+		size_t lines = 0;
+		const char *p = pbody;
+		while (*p) {
+			const char *eol = strchr(p, '\n');
+			size_t raw_len = eol ? (size_t)(eol - p) : strlen(p);
+			size_t len = (raw_len > 0 && p[raw_len - 1U] == '\r') ? (raw_len - 1U) : raw_len;
+			if ((len >= 7U && strncmp(p, "http://", 7U) == 0) ||
+			    (len >= 8U && strncmp(p, "https://", 8U) == 0)) {
+				if ((line_contains(p, len, "/rtp/") ||
+				     line_contains(p, len, "/udp/") ||
+				     line_contains(p, len, "/fcc/")) &&
+				    !line_contains(p, len, "token=") &&
+				    !line_contains(p, len, "r2h-token="))
+					lines++;
+			}
+			if (!eol)
+				break;
+			p = eol + 1;
+		}
+		/* "?token=" / "&token=" is 7 bytes plus the encoded token */
+		size_t add = 7U + strlen(etok);
+		if (lines > 0 && lines < (SIZE_MAX - plen - 1U) / add) {
+			size_t cap = plen + lines * add + 1U;
+			if (cap <= 16U * 1024U * 1024U) {
+				char *out = malloc(cap);
+				if (!out) {
+					free(pbody);
+					return false;
+				}
+				size_t opos = 0;
+				p = pbody;
+				while (*p) {
+					const char *eol = strchr(p, '\n');
+					size_t raw_len = eol ? (size_t)(eol - p) : strlen(p);
+					bool has_cr = (raw_len > 0 && p[raw_len - 1U] == '\r');
+					size_t len = has_cr ? (raw_len - 1U) : raw_len;
+					bool rewrite = false;
+					if ((len >= 7U && strncmp(p, "http://", 7U) == 0) ||
+					    (len >= 8U && strncmp(p, "https://", 8U) == 0)) {
+						if ((line_contains(p, len, "/rtp/") ||
+						     line_contains(p, len, "/udp/") ||
+						     line_contains(p, len, "/fcc/")) &&
+						    !line_contains(p, len, "token=") &&
+						    !line_contains(p, len, "r2h-token="))
+							rewrite = true;
+					}
+					memcpy(out + opos, p, len);
+					opos += len;
+					if (rewrite) {
+						const char *sep = line_contains(p, len, "?") ? "&token=" : "?token=";
+						size_t slen = strlen(sep);
+						memcpy(out + opos, sep, slen);
+						opos += slen;
+						memcpy(out + opos, etok, strlen(etok));
+						opos += strlen(etok);
+					}
+					if (has_cr)
+						out[opos++] = '\r';
+					if (eol) {
+						out[opos++] = '\n';
+						p = eol + 1;
+					} else {
+						break;
+					}
+				}
+				out[opos] = '\0';
+				free(pbody);
+				body = out;
+				blen = opos;
+			}
+		}
+	}
+
+	c->static_body = body;
+	c->static_len = is_head ? 0 : blen;
+	c->static_sent = 0;
+	c->mode = CLI_STATIC_RESP;
+	c->hdr_sent = 0;
+	c->hdr_len = (size_t)snprintf(c->hdr_buf, sizeof(c->hdr_buf),
+		"HTTP/1.1 200 OK\r\n"
+		"Server: zte-iptv-msd/1.0\r\n"
+		"Content-Type: audio/x-mpegurl; charset=utf-8\r\n"
+		"Content-Disposition: inline; filename=\"playlist.m3u\"\r\n"
+		"Cache-Control: no-store\r\n"
+		"Connection: close\r\n"
+		"Content-Length: %zu\r\n\r\n",
+		blen);
+	flush_client_stream(c);
+	return true;
+}
+
 static void handle_http_request(struct http_client *c)
 {
 	char method[16] = "", url[1024] = "";
@@ -1932,8 +2435,9 @@ static void handle_http_request(struct http_client *c)
 		}
 	}
 
-	if (strcmp(path, "/status") == 0 || strcmp(path, "/status.json") == 0) {
-		bool html = (strcmp(path, "/status") == 0);
+	if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0 ||
+	    strcmp(path, "/status") == 0 || strcmp(path, "/status.json") == 0) {
+		bool html = (strcmp(path, "/status.json") != 0);
 		size_t blen = 0;
 		c->static_body = render_status_payload(c->ctx, html, &blen);
 		if (!c->static_body) {
@@ -1952,6 +2456,33 @@ static void handle_http_request(struct http_client *c)
 			"Connection: close\r\n\r\n",
 			html ? "text/html" : "application/json", blen);
 		flush_client_stream(c);
+		return;
+	}
+
+	if (strcmp(path, "/playlist.m3u") == 0 || strcmp(path, "/iptv.m3u") == 0) {
+		if (!ext_playlist_installed()) {
+			send_http_error(c, 404, "Playlist extension not installed. Install zte-iptv-epg-shanghai.\n");
+			return;
+		}
+		if (!serve_playlist(c, is_head))
+			send_http_error(c, 404, "Playlist not ready. Configure it in luci-app-zte-iptv.\n");
+		return;
+	}
+
+	if (strcmp(path, "/player") == 0 || strcmp(path, "/player.html") == 0) {
+		if (!ext_player_installed() ||
+		    !serve_static_file(c, PLAYER_HTML_PATH, "text/html; charset=utf-8",
+				       "no-store", 4U * 1024U * 1024U, is_head))
+			send_http_error(c, 404, "Player page not installed. Install zte-iptv-epg-shanghai.\n");
+		return;
+	}
+
+	if (strcmp(path, "/mpegts.min.js") == 0) {
+		const char *cc = c->ctx->token[0] ? "private, max-age=86400" : "public, max-age=86400";
+		if (!ext_player_installed() ||
+		    !serve_static_file(c, MPEGTS_JS_PATH, "application/javascript; charset=utf-8",
+				       cc, 4U * 1024U * 1024U, is_head))
+			send_http_error(c, 404, "mpegts.js not installed. Install zte-iptv-epg-shanghai.\n");
 		return;
 	}
 
@@ -2258,17 +2789,39 @@ static void on_timer_tick(struct msd_ctx *ctx)
 				h->join_fail_count++;
 				h->next_join_retry_ms = now + 2000ULL;
 			}
-		} else if (h->fcc_st == FCC_UNICAST && now >= h->fcc_start_ms + 1200ULL) {
-			/* Proactively join multicast if FMT=4 sync wasn't sent yet */
-			h->fcc_st = FCC_SYNCING;
-			(void)hub_join_multicast(h);
-		} else if ((h->fcc_st == FCC_UNICAST || h->fcc_st == FCC_SYNCING) &&
-			   now >= h->fcc_start_ms + ctx->fcc_timeout_ms) {
-			hub_close_fcc(h, true);
-			h->fcc_st = FCC_MCAST_ACTIVE;
-			if (hub_join_multicast(h) < 0) {
-				h->join_fail_count++;
-				h->next_join_retry_ms = now + 2000ULL;
+		} else if (h->fcc_st == FCC_UNICAST) {
+			/* Wait for server FMT=4 sync notification while unicast catches up;
+			 * force-join multicast if unicast stalls (>400ms) or exceeds catch-up cap. */
+			uint64_t catchup_cap = (uint64_t)ctx->fcc_timeout_ms * 3ULL;
+			if (catchup_cap < 12000ULL)
+				catchup_cap = 12000ULL;
+			if (now >= h->fcc_last_rx_ms + 400ULL || now >= h->fcc_start_ms + catchup_cap) {
+				h->fcc_st = FCC_SYNCING;
+				h->fcc_sync_start_ms = now;
+				if (hub_join_multicast(h) < 0) {
+					h->join_fail_count++;
+					h->next_join_retry_ms = now + 2000ULL;
+				}
+			}
+		} else if (h->fcc_st == FCC_SYNCING) {
+			/* Wait for unicast to catch up to buffered multicast; cut over cleanly if
+			 * unicast stops arriving (300ms when multicast is buffered, 800ms otherwise)
+			 * or sync window exceeds fcc_timeout_ms. */
+			uint64_t ref_ms = h->fcc_last_rx_ms > h->fcc_sync_start_ms
+				? h->fcc_last_rx_ms : h->fcc_sync_start_ms;
+			uint64_t stall_ms = h->pend_count > 0 ? 300ULL : 800ULL;
+			if (now >= ref_ms + stall_ms ||
+			    (h->fcc_sync_start_ms > 0 && now >= h->fcc_sync_start_ms + ctx->fcc_timeout_ms)) {
+				size_t drained = hub_finish_fcc_sync(h);
+				if (drained > 0) {
+					hub_flush_clients(h);
+					if (!h->used)
+						continue;
+				}
+				if (!h->mcast_joined && hub_join_multicast(h) < 0) {
+					h->join_fail_count++;
+					h->next_join_retry_ms = now + 2000ULL;
+				}
 			}
 		}
 
@@ -2381,6 +2934,7 @@ int main(int argc, char **argv)
 	ctx.ep_fd = -1;
 	ctx.listen_fd = -1;
 	ctx.tmr_fd = -1;
+	ctx.pace_fd = -1;
 
 	while ((opt = getopt(argc, argv, "b:p:m:g:u:R:P:B:c:j:F:T:U:k:s:C:DNXh")) != -1) {
 		switch (opt) {
@@ -2456,6 +3010,12 @@ int main(int argc, char **argv)
 			return 1;
 		}
 	}
+	/* SO_REUSEPORT: a second instance would take over part of the clients */
+	if (optind < argc) {
+		fprintf(stderr, "zte-iptv-msd: unexpected argument '%s', see -h\n",
+			argv[optind]);
+		return 1;
+	}
 
 	if (ring_kb < 256)
 		ring_kb = 256;
@@ -2530,6 +3090,16 @@ int main(int argc, char **argv)
 	if (epoll_ctl(ctx.ep_fd, EPOLL_CTL_ADD, ctx.tmr_fd, &tev) < 0)
 		return 1;
 
+	ctx.pace_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+	if (ctx.pace_fd < 0)
+		return 1;
+	struct epoll_event pev = {
+		.events = EPOLLIN,
+		.data.u64 = ep_make_token(EP_PACE, 0, next_ep_gen(&ctx)),
+	};
+	if (epoll_ctl(ctx.ep_fd, EPOLL_CTL_ADD, ctx.pace_fd, &pev) < 0)
+		return 1;
+
 	ctx.start_ms = mono_ms();
 	ctx.last_rate_ms = ctx.start_ms;
 	write_status_file(&ctx);
@@ -2567,6 +3137,17 @@ int main(int argc, char **argv)
 			case EP_TIMER:
 				on_timer_tick(&ctx);
 				break;
+			case EP_PACE: {
+				uint64_t exp;
+				while (read(ctx.pace_fd, &exp, sizeof(exp)) > 0) {
+				}
+				for (int j = 0; j < MAX_HUBS && ctx.paced_hubs > 0; j++) {
+					struct channel_hub *h = &ctx.hubs[j];
+					if (h->used && h->mcast_paced && h->mcast_fd >= 0)
+						hub_on_udp_readable(h, h->mcast_fd, false);
+				}
+				break;
+			}
 			case EP_HUB_MCAST:
 				if (slot < MAX_HUBS) {
 					struct channel_hub *h = &ctx.hubs[slot];
@@ -2625,6 +3206,8 @@ int main(int argc, char **argv)
 		close(ctx.listen_fd);
 	if (ctx.tmr_fd >= 0)
 		close(ctx.tmr_fd);
+	if (ctx.pace_fd >= 0)
+		close(ctx.pace_fd);
 	if (ctx.ep_fd >= 0)
 		close(ctx.ep_fd);
 	closelog();
