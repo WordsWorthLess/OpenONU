@@ -1,0 +1,35 @@
+#!/bin/sh
+# G1615 WPS button, run by /etc/rc.button/wps (hold time on release):
+#   < 3 s   toggle LEDs
+#   3-7 s   AP WPS
+#   >= 8 s  client WPS
+# exit 0 stops the stock 40-wps_ap / 50-wps_sta; other boards fall through.
+
+grep -Eq '^(zte,g1615|zte,g7615av5)' /tmp/sysinfo/board_name 2>/dev/null || exit 1
+[ "$ACTION" = "released" ] || exit 0
+
+MUTE=/var/run/zte-leds-muted
+POWER=/sys/class/leds/green:power
+
+if [ "$SEEN" -ge 8 ]; then
+	if /etc/rc.wps/50-wps_sta; then
+		logger -t button "client WPS started"
+	else
+		logger -t button "client WPS not started (no client interface?)"
+	fi
+elif [ "$SEEN" -ge 3 ]; then
+	if SEEN=0 /etc/rc.wps/40-wps_ap >/dev/null; then
+		logger -t button "AP WPS started"
+	else
+		logger -t button "AP WPS not started (wps_pushbutton enabled?)"
+	fi
+elif [ -e "$MUTE" ]; then
+	rm -f "$MUTE"
+	echo 1 > "$POWER/brightness"
+else
+	: > "$MUTE"
+	echo 0 > "$POWER/brightness"
+	echo 0 > /sys/class/leds/green:pon/brightness
+fi
+
+exit 0
