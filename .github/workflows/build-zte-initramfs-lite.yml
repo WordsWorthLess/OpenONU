@@ -1,0 +1,240 @@
+
+name: Build OpenONU ZTE Lite Initramfs (17 Profiles)
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-zte-initramfs-lite-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ZTE Lite Initramfs (Linux 7.4)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/powershell \
+            /usr/local/share/chromium
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang llvm lld dwarves flex bison g++ gawk gettext git \
+            libncurses-dev libssl-dev libelf-dev libdw-dev libzstd-dev zlib1g-dev \
+            python3-dev python3-setuptools python3-pyelftools swig rsync unzip \
+            wget curl file time xsltproc zstd xz-utils cmake ninja-build pkg-config \
+            cpio bc kmod libgnutls28-dev uuid-dev device-tree-compiler u-boot-tools
+
+          clang --version
+          ld.lld --version
+          llvm-objcopy --version
+          pahole --version || true
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          python3 scripts/patch-feeds.py --strict
+          ./scripts/feeds update -i
+          ./scripts/feeds install -a
+
+      - name: Configure ZTE Lite Initramfs
+        shell: bash
+        run: |
+          {
+            echo "CONFIG_TARGET_zte=y"
+            echo "CONFIG_TARGET_zte_zx279133=y"
+            echo "CONFIG_TARGET_MULTI_PROFILE=y"
+            echo "CONFIG_TARGET_PER_DEVICE_ROOTFS=y"
+
+            # Wired 2.5G + 3xGE PON ONUs
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_star_sg350h=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_star_sg350h=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_cmdc_hx5-9salite=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_cmdc_hx5-9salite=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_skyworth_sk-d840n=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_skyworth_sk-d840n=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_skyworth_sk-d849n-cu=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_skyworth_sk-d849n-cu=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7005mv3=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_f7005mv3=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7005tv3=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_f7005tv3=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7015tv3=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_f7015tv3=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7015uv3b=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_f7015uv3b=\"\""
+
+            # Wi-Fi 6 / FTTR
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_skyworth_sk-d847n=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_skyworth_sk-d847n=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_g7615=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7615mv3=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_f7615mv3=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7615mv30=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_f7615mv30=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7615tv3=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_f7615tv3=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_f7615uv3b=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_f7615uv3b=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615av5=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_g7615av5=\"\""
+
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7615v2=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_g7615v2=\"\""
+
+            # Wi-Fi 7 / 10G
+            echo "CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_zte_g7715v5=y"
+            echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_g7715v5=\"\""
+
+            # Original shared configuration
+            cat configs/zte.config
+
+            # ------------------------------------------------
+            # Lite INITRAMFS only:
+            # Disable HONK / DAE / V2Ray databases / Tailscale
+            # ------------------------------------------------
+
+            echo "# CONFIG_PACKAGE_dae is not set"
+            echo "# CONFIG_PACKAGE_dae-geoip is not set"
+            echo "# CONFIG_PACKAGE_dae-geosite is not set"
+            echo "# CONFIG_PACKAGE_honk is not set"
+
+            echo "# CONFIG_PACKAGE_luci-lib-daeuniverse is not set"
+            echo "# CONFIG_PACKAGE_luci-i18n-daeuniverse-zh-cn is not set"
+            echo "# CONFIG_PACKAGE_luci-app-dae is not set"
+            echo "# CONFIG_PACKAGE_luci-app-honk is not set"
+
+            echo "# CONFIG_PACKAGE_v2ray-geoip is not set"
+            echo "# CONFIG_PACKAGE_v2ray-geosite is not set"
+
+            echo "# CONFIG_PACKAGE_tailscale is not set"
+
+          } > .config
+
+          make defconfig
+
+      - name: Verify Lite configuration
+        shell: bash
+        run: |
+          set -e
+
+          assert_cfg() {
+            grep -qx "$1" .config || {
+              echo "Missing configuration: $1"
+              exit 1
+            }
+          }
+
+          assert_not_set() {
+            if grep -q "^$1=" .config; then
+              echo "Unexpected enabled package: $1"
+              exit 1
+            fi
+          }
+
+          assert_cfg 'CONFIG_TARGET_zte_zx279133=y'
+          assert_cfg 'CONFIG_LINUX_7_4=y'
+          assert_cfg 'CONFIG_TARGET_MULTI_PROFILE=y'
+          assert_cfg 'CONFIG_TARGET_PER_DEVICE_ROOTFS=y'
+          assert_cfg 'CONFIG_TARGET_ROOTFS_INITRAMFS=y'
+          assert_cfg 'CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y'
+          assert_cfg 'CONFIG_TARGET_ROOTFS_SQUASHFS=y'
+
+          # Essential ZTE hardware components must remain enabled
+          assert_cfg 'CONFIG_PACKAGE_kmod-zte-npu=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-zte-fnoffload=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-zte-npu-pon=y'
+          assert_cfg 'CONFIG_PACKAGE_kmod-zte-direct-ge=y'
+          assert_cfg 'CONFIG_PACKAGE_zte-pon-tools=y'
+          assert_cfg 'CONFIG_PACKAGE_dnsmasq-full=y'
+          assert_cfg 'CONFIG_PACKAGE_firewall4=y'
+          assert_cfg 'CONFIG_PACKAGE_luci-theme-openonu=y'
+
+          # Proxy-related user-space packages must be disabled
+          assert_not_set CONFIG_PACKAGE_dae
+          assert_not_set CONFIG_PACKAGE_dae-geoip
+          assert_not_set CONFIG_PACKAGE_dae-geosite
+          assert_not_set CONFIG_PACKAGE_honk
+          assert_not_set CONFIG_PACKAGE_luci-lib-daeuniverse
+          assert_not_set CONFIG_PACKAGE_luci-i18n-daeuniverse-zh-cn
+          assert_not_set CONFIG_PACKAGE_luci-app-dae
+          assert_not_set CONFIG_PACKAGE_luci-app-honk
+          assert_not_set CONFIG_PACKAGE_v2ray-geoip
+          assert_not_set CONFIG_PACKAGE_v2ray-geosite
+          assert_not_set CONFIG_PACKAGE_tailscale
+
+          echo "Lite INITRAMFS configuration verified."
+
+          echo "=== Disabled packages ==="
+          grep -E '^# CONFIG_PACKAGE_(dae|honk|luci-lib-daeuniverse|luci-i18n-daeuniverse|luci-app-dae|luci-app-honk|v2ray-geoip|v2ray-geosite|tailscale)' .config || true
+
+      - name: Download source packages
+        run: |
+          make download -j8 || make download -j1 V=s
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Compile ZTE Lite Initramfs
+        run: |
+          env -u CI -u GITHUB_ACTIONS make -j$(nproc) \
+            || env -u CI -u GITHUB_ACTIONS make -j1 V=s
+
+          df -h
+
+      - name: Collect Lite INITRAMFS images
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p release_out
+
+          find bin/targets/zte/zx279133 -maxdepth 1 -type f \
+            -name '*-initramfs.itb' \
+            -exec cp -v {} release_out/ \;
+
+          COUNT=$(find release_out -maxdepth 1 -name '*-initramfs.itb' | wc -l)
+
+          echo "Lite INITRAMFS images: $COUNT"
+          test "$COUNT" -eq 17
+
+          ls -lh release_out/
+
+      - name: Upload Lite INITRAMFS artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: firmware-zte-initramfs-lite
+          path: release_out/*.itb
+          if-no-files-found: error
+          retention-days: 14
