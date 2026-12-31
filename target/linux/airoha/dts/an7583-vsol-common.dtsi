@@ -75,8 +75,9 @@
 
 	pon_pins: pon-pins {
 		mux {
+			/* Leave GPIO15/TX_DISABLE under optical frontend control. */
 			function = "pon";
-			groups = "pon";
+			groups = "pon_tx_disable_gpio";
 		};
 	};
 
@@ -218,6 +219,9 @@
 		compatible = "airoha,en7572";
 		reg = <0x50>;
 
+		/* Logical high keeps optical transmission disabled during probe. */
+		tx-disable-gpios = <&an7583_pinctrl 15 GPIO_ACTIVE_HIGH>;
+
 		nvmem-cells = <&en7572_bob>;
 		nvmem-cell-names = "calibration";
 		/* Fallback if art@0x260000 is absent or blank; NVMEM takes priority. */
@@ -233,6 +237,10 @@
 
 &npu {
 	status = "okay";
+};
+
+&pciephy {
+	status = "disabled";
 };
 
 &eth {
