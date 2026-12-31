@@ -7,6 +7,10 @@ on:
         description: "Optional: skip build and publish firmware-zte-linux74 from an existing run ID"
         required: false
         default: ""
+      clean:
+        description: "不使用旧缓存，从头编译"
+        type: boolean
+        default: false
 
 concurrency:
   group: build-zte-${{ github.ref }}
@@ -38,6 +42,11 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v6
+
+      # OpenWrt 用源码文件的 mtime 判断是否重编；checkout 每次都会刷新 mtime，
+      # 固定下来后，缓存的工具链才能被复用
+      - name: Normalize source timestamps
+        run: git ls-files -z | xargs -0 touch -h -d '2020-01-01 00:00:00 UTC'
 
       - name: Install build dependencies (OpenWrt + Clang/LLVM/LLD + BTF + FIT tools)
         run: |
@@ -111,6 +120,8 @@ jobs:
             echo "CONFIG_TARGET_DEVICE_PACKAGES_zte_zx279133_DEVICE_zte_g7715v5=\"\""
 
             cat configs/zte.config
+            echo "CONFIG_DEVEL=y"
+            echo "CONFIG_CCACHE=y"
           } > .config
 
           make defconfig
@@ -121,6 +132,7 @@ jobs:
 
           assert_cfg 'CONFIG_TARGET_zte_zx279133=y'
           assert_cfg 'CONFIG_LINUX_7_4=y'
+          assert_cfg 'CONFIG_CCACHE=y'
           assert_cfg 'CONFIG_TARGET_MULTI_PROFILE=y'
           assert_cfg 'CONFIG_TARGET_PER_DEVICE_ROOTFS=y'
           assert_cfg 'CONFIG_TARGET_ROOTFS_INITRAMFS=y'
@@ -186,15 +198,82 @@ jobs:
           echo "=== Verified key options ==="
           grep -E '^(CONFIG_LINUX_7_4|CONFIG_BPF_TOOLCHAIN|CONFIG_KERNEL_DEBUG_INFO_BTF|CONFIG_PACKAGE_kmod-zte-|CONFIG_PACKAGE_kmod-npu-tun|CONFIG_PACKAGE_kmod-mt7915e|CONFIG_PACKAGE_kmod-ath12k|CONFIG_PACKAGE_kmod-nft-fullcone|CONFIG_PACKAGE_dae=|CONFIG_PACKAGE_honk=|CONFIG_PACKAGE_tailscale=)' .config || true
 
-      - name: Download source packages
+      # 缓存 key 与 build-1615.yml 相同（g1615- 前缀），两个 workflow 可以互相复用
+      # ---------- 缓存恢复 ----------
+      - name: Restore source downloads
+        if: ${{ !inputs.clean }}
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          key: g1615-dl-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: g1615-dl-
+
+      - name: Restore host tools and toolchain
+        id: tc
+        if: ${{ !inputs.clean }}
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+            build_dir/host
+            build_dir/toolchain-*
+          # 工具链相关源码一变就换 key，不做模糊匹配
+          key: g1615-tc-v1-${{ hashFiles('tools/**', 'toolchain/**', 'include/**', 'rules.mk', 'target/linux/generic/**', 'target/linux/zte/Makefile', 'target/linux/zte/patches-7.4/**', 'configs/zte.config') }}
+
+      - name: Restore ccache
+        if: ${{ !inputs.clean }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: g1615-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: g1615-ccache-
+
+      # ---------- 编译 ----------
+      - name: Limit ccache size
         run: |
-          make download -j8 || make download -j1 V=s
+          mkdir -p .ccache
+          echo "max_size = 3G" > .ccache/ccache.conf
+
+      - name: Download sources
+        run: |
+          make download -j16 || make download -j1 V=s
           find dl -size -1024c -exec ls -l {} \;
+
+      - name: Save source downloads
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: g1615-dl-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Build host tools and toolchain
+        run: |
+          env -u CI -u GITHUB_ACTIONS make tools/install toolchain/install -j$(($(nproc) + 1)) \
+            || env -u CI -u GITHUB_ACTIONS make tools/install toolchain/install -j1 V=s
+
+      # 编完工具链立即保存，即使后面的步骤失败，下次也能复用
+      - name: Save host tools and toolchain
+        if: ${{ !inputs.clean && steps.tc.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            staging_dir/host
+            staging_dir/toolchain-*
+            build_dir/host
+            build_dir/toolchain-*
+          key: ${{ steps.tc.outputs.cache-primary-key }}
 
       - name: Compile ZTE 18-ONU firmware fleet (Linux 7.4)
         run: |
           env -u CI -u GITHUB_ACTIONS make -j$(nproc) || env -u CI -u GITHUB_ACTIONS make -j1 V=s
           df -h
+
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: g1615-ccache-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Collect ZTE sysupgrade (.bin) and initramfs (.itb) firmware images
         run: |
